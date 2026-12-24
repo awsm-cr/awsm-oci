@@ -1,245 +1,214 @@
 module Awsm::Oci
-  # OCI Content Descriptor referencing a blob or manifest by media type,
-  # cryptographic digest, and byte length.
-  #
-  # ```
-  # desc = Awsm::Oci::Descriptor.new(
-  #   media_type: Awsm::Oci::MediaType::WASM_MODULE_LAYER,
-  #   digest: "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  #   size: 0_i64,
-  # )
-  # desc.to_json
-  # ```
+  # Platform an index entry is built for.
+  struct Platform
+    include JSON::Serializable
+
+    # `wasm` for WebAssembly artifacts.
+    getter architecture : String
+
+    # `wasip1` for modules, `wasip2` for components.
+    getter os : String
+
+    def initialize(@architecture : String, @os : String)
+    end
+  end
+
+  # Reference to content by media type, digest and size.
   struct Descriptor
     include JSON::Serializable
 
-    # Media type of the referenced content.
+    # Media type of the content.
     @[JSON::Field(key: "mediaType")]
     getter media_type : String
 
-    # Cryptographic digest of the referenced content (e.g. `"sha256:..."`).
-    getter digest : String
+    # Digest of the content.
+    getter digest : ContentDigest
 
-    # Size in bytes of the referenced content.
+    # Size of the content in bytes.
     getter size : Int64
 
-    # Optional arbitrary key-value annotations attached to the descriptor.
-    @[JSON::Field(emit_null: false)]
+    # Type of the artifact, when the descriptor points to a manifest.
+    @[JSON::Field(key: "artifactType")]
+    getter artifact_type : String?
+
+    # Platform, when the descriptor is an index entry.
+    getter platform : Platform?
+
+    # Free-form metadata.
     getter annotations : Hash(String, String)?
 
-    # Optional list of external URLs from which the content may be downloaded.
-    @[JSON::Field(emit_null: false)]
-    getter urls : Array(String)?
-
-    # Creates a new `Descriptor`.
-    #
-    # ```
-    # desc = Awsm::Oci::Descriptor.new(
-    #   media_type: Awsm::Oci::MediaType::OCI_EMPTY_CONFIG,
-    #   digest: Awsm::Oci.sha256_digest("{}".to_slice),
-    #   size: 2_i64,
-    # )
-    # ```
     def initialize(
       @media_type : String,
-      @digest : String,
+      @digest : ContentDigest,
       @size : Int64,
+      @artifact_type : String? = nil,
+      @platform : Platform? = nil,
       @annotations : Hash(String, String)? = nil,
-      @urls : Array(String)? = nil,
     )
+    end
+
+    # Describes *bytes*, hashed with SHA-256.
+    def self.of(bytes : Bytes, media_type : String) : Descriptor
+      new(media_type, ContentDigest.of(bytes), bytes.size.to_i64)
     end
   end
 
-  # OCI Image Manifest (schema version 2) describing a WebAssembly artifact's
-  # config descriptor, layer descriptors, and optional annotations.
-  #
-  # ```
-  # manifest = Awsm::Oci::Manifest.from_json(json_string)
-  # if layer = manifest.wasm_layer
-  #   puts "Wasm layer: #{layer.media_type} (#{layer.size} bytes)"
-  # end
-  # ```
+  # Image manifest: one artifact, made of a config and layers.
   struct Manifest
     include JSON::Serializable
 
-    # OCI manifest schema version (always `2` for OCI Image Spec v1).
     @[JSON::Field(key: "schemaVersion")]
-    getter schema_version : Int32 = 2
+    getter schema_version : Int32
 
-    # Optional manifest media type (typically `MediaType::OCI_MANIFEST`).
-    @[JSON::Field(key: "mediaType", emit_null: false)]
+    # Media type of the manifest itself.
+    @[JSON::Field(key: "mediaType")]
     getter media_type : String?
 
-    # Optional OCI 1.1 artifact type identifying the artifact kind.
-    @[JSON::Field(key: "artifactType", emit_null: false)]
+    # Type of the artifact. Unset for Wasm artifacts, whose config media type
+    # identifies them.
+    @[JSON::Field(key: "artifactType")]
     getter artifact_type : String?
 
-    # Descriptor for the image/artifact configuration blob.
+    # Config blob.
     getter config : Descriptor
 
-    # Ordered list of layer descriptors comprising the artifact.
+    # Content blobs.
     getter layers : Array(Descriptor)
 
-    # Optional key-value annotations attached to the manifest.
-    @[JSON::Field(emit_null: false)]
+    # Manifest this one refers to, for signatures, SBOMs and the like.
+    getter subject : Descriptor?
+
+    # Free-form metadata.
     getter annotations : Hash(String, String)?
 
-    # Creates a new `Manifest`.
-    #
-    # ```
-    # manifest = Awsm::Oci::Manifest.new(
-    #   config: config_descriptor,
-    #   layers: [layer_descriptor],
-    #   media_type: Awsm::Oci::MediaType::OCI_MANIFEST,
-    # )
-    # ```
     def initialize(
       @config : Descriptor,
       @layers : Array(Descriptor),
-      @schema_version : Int32 = 2,
       @media_type : String? = MediaType::OCI_MANIFEST,
       @artifact_type : String? = nil,
+      @subject : Descriptor? = nil,
       @annotations : Hash(String, String)? = nil,
     )
+      @schema_version = 2
     end
 
-    # Returns the first layer descriptor whose media type identifies a
-    # WebAssembly component or core module, or `nil` if none is present.
-    #
-    # ```
-    # layer = manifest.wasm_layer
-    # ```
-    def wasm_layer : Descriptor?
-      @layers.find { |layer| MediaType.wasm_layer?(layer.media_type) }
-    end
-
-    # Returns `true` if the manifest's WebAssembly layer is a WebAssembly
-    # Component Model artifact (`MediaType::WASM_COMPONENT_LAYER`).
-    #
-    # ```
-    # manifest.component? # => true
-    # ```
-    def component? : Bool
-      if layer = wasm_layer
-        MediaType.wasm_component?(layer.media_type)
-      else
-        false
+    # Returns the WebAssembly layer. Raises `UnsupportedArtifactError` unless
+    # there is exactly one layer and it is WebAssembly, as the CNCF layout
+    # requires consumers to do.
+    def wasm_layer : Descriptor
+      layer = layers.first?
+      if layer.nil? || layers.size > 1 || !MediaType.wasm_layer?(layer.media_type)
+        found = layers.first(8).map(&.media_type.[0, 100].inspect).join(", ")
+        raise UnsupportedArtifactError.new("Expected exactly one #{MediaType::WASM_LAYER} layer, found #{layers.size}: [#{found}]")
       end
+      layer
     end
   end
 
-  # Optional Component Model metadata embedded inside a `WasmConfig` object.
-  #
-  # ```
-  # meta = Awsm::Oci::WasmComponentMetadata.new(
-  #   exports: ["wasi:http/incoming-handler@0.2.0"],
-  #   imports: ["wasi:io/streams@0.2.0"],
-  #   target: "wasi:http/proxy@0.2.0",
-  # )
-  # ```
-  struct WasmComponentMetadata
+  # Image index: a list of manifests, for instance one per platform.
+  struct Index
     include JSON::Serializable
 
-    # Exported WIT interfaces or world items.
-    @[JSON::Field(emit_null: false)]
-    getter exports : Array(String)?
+    @[JSON::Field(key: "schemaVersion")]
+    getter schema_version : Int32
 
-    # Imported WIT interfaces or world items.
-    @[JSON::Field(emit_null: false)]
-    getter imports : Array(String)?
+    # Media type of the index itself.
+    @[JSON::Field(key: "mediaType")]
+    getter media_type : String?
 
-    # Optional target WIT world identifier.
-    @[JSON::Field(emit_null: false)]
-    getter target : String?
+    # Listed manifests.
+    getter manifests : Array(Descriptor)
 
-    # Creates a new `WasmComponentMetadata`.
-    #
-    # ```
-    # meta = Awsm::Oci::WasmComponentMetadata.new(target: "wasi:cli/command@0.2.0")
-    # ```
+    # Free-form metadata.
+    getter annotations : Hash(String, String)?
+
     def initialize(
-      @exports : Array(String)? = nil,
-      @imports : Array(String)? = nil,
-      @target : String? = nil,
+      @manifests : Array(Descriptor),
+      @media_type : String? = MediaType::OCI_INDEX,
+      @annotations : Hash(String, String)? = nil,
     )
+      @schema_version = 2
+    end
+
+    # Selects the WebAssembly entry for the first of *systems* that is listed.
+    # Returns `nil` if there is none.
+    def select_wasm(systems : Enumerable(String)) : Descriptor?
+      systems.each do |os|
+        entry = manifests.find do |candidate|
+          candidate.platform.try { |platform| platform.architecture == "wasm" && platform.os == os }
+        end
+        return entry if entry
+      end
+      nil
     end
   end
 
-  # CNCF WebAssembly OCI configuration object (`application/vnd.wasm.config.v1+json`).
-  #
-  # ```
-  # config = Awsm::Oci::WasmConfig.new(
-  #   layer_digests: ["sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"],
-  #   os: "wasip2",
-  #   component: Awsm::Oci::WasmComponentMetadata.new,
-  # )
-  # config.to_json
-  # ```
-  struct WasmConfig
-    include JSON::Serializable
+  # A manifest or index exactly as the registry stores it, with the descriptor
+  # that identifies it. Its digest has been verified or computed locally.
+  struct ManifestDocument
+    # Digest, size and media type of `#bytes`.
+    getter descriptor : Descriptor
 
-    # Target CPU/VM architecture (always `"wasm"` for WebAssembly artifacts).
-    getter architecture : String = "wasm"
+    # Serialized form, as hashed.
+    getter bytes : Bytes
 
-    # Target operating system / WASI profile (`"wasip1"` for core modules, `"wasip2"` for components).
-    getter os : String = "wasip1"
+    # Parsed form.
+    getter content : Manifest | Index
 
-    # Ordered list of layer content digests referenced by this configuration.
-    @[JSON::Field(key: "layerDigests")]
-    getter layer_digests : Array(String) = [] of String
-
-    # Optional Component Model metadata (present for Wasm components).
-    @[JSON::Field(emit_null: false)]
-    getter component : WasmComponentMetadata?
-
-    # Optional RFC 3339 creation timestamp.
-    @[JSON::Field(emit_null: false)]
-    getter created : String?
-
-    # Optional author metadata string.
-    @[JSON::Field(emit_null: false)]
-    getter author : String?
-
-    # Creates a new `WasmConfig`.
-    #
-    # ```
-    # config = Awsm::Oci::WasmConfig.new(
-    #   layer_digests: [layer_digest],
-    #   os: "wasip1",
-    # )
-    # ```
-    def initialize(
-      @layer_digests : Array(String) = [] of String,
-      @architecture : String = "wasm",
-      @os : String = "wasip1",
-      @component : WasmComponentMetadata? = nil,
-      @created : String? = nil,
-      @author : String? = nil,
-    )
+    private def initialize(@descriptor : Descriptor, @bytes : Bytes, @content : Manifest | Index)
     end
-  end
 
-  # Response payload for the OCI Distribution Spec `GET /v2/<name>/tags/list` endpoint.
-  #
-  # ```
-  # list = Awsm::Oci::TagsList.from_json(%({"name":"awsm-cr/hello","tags":["v1.0.0","latest"]}))
-  # list.tags # => ["v1.0.0", "latest"]
-  # ```
-  struct TagsList
-    include JSON::Serializable
+    # The content as a manifest. Raises `UnsupportedArtifactError` if it is an
+    # index.
+    def manifest : Manifest
+      content.as?(Manifest) || raise UnsupportedArtifactError.new("#{descriptor.digest} is an index, not a manifest")
+    end
 
-    # Repository name returned by the registry.
-    getter name : String
+    # The content as an index. Raises `UnsupportedArtifactError` if it is a
+    # manifest.
+    def index : Index
+      content.as?(Index) || raise UnsupportedArtifactError.new("#{descriptor.digest} is a manifest, not an index")
+    end
 
-    # List of tags in the repository (`nil` when the repository has no tags).
-    getter tags : Array(String)?
+    # Fields that tell manifests and indexes apart.
+    private struct Shape
+      include JSON::Serializable
+      @[JSON::Field(key: "schemaVersion")]
+      getter schema_version : Int32
+      @[JSON::Field(key: "mediaType")]
+      getter media_type : String?
+      getter layers : Array(JSON::Any)?
+      getter config : JSON::Any?
+      getter manifests : Array(JSON::Any)?
+    end
 
-    # Creates a new `TagsList`.
+    # Parses *bytes*, which the registry labelled *content_type*.
     #
-    # ```
-    # list = Awsm::Oci::TagsList.new("awsm-cr/hello", ["v1.0.0"])
-    # ```
-    def initialize(@name : String, @tags : Array(String)? = nil)
+    # Raises `UnsupportedArtifactError` if the label and the content disagree
+    # or the content could be read both as a manifest and as an index: two
+    # clients must never see different artifacts behind one digest.
+    def self.parse(bytes : Bytes, content_type : String?, digest : ContentDigest) : ManifestDocument
+      json = String.new(bytes)
+      raise UnsupportedArtifactError.new("Manifest is not valid UTF-8") unless json.valid_encoding?
+      shape = Shape.from_json(json)
+      media_type = shape.media_type || content_type || raise UnsupportedArtifactError.new("Manifest has no media type")
+      if content_type && content_type != media_type
+        raise UnsupportedArtifactError.new("Manifest is served as #{content_type.inspect} but declares #{media_type.inspect}")
+      end
+      unless shape.schema_version == 2
+        raise UnsupportedArtifactError.new("Unsupported manifest schema version #{shape.schema_version}")
+      end
+
+      if MediaType.manifest?(media_type) && shape.manifests.nil?
+        content = Manifest.from_json(json)
+      elsif MediaType.index?(media_type) && shape.layers.nil? && shape.config.nil?
+        content = Index.from_json(json)
+      else
+        raise UnsupportedArtifactError.new("Unsupported or ambiguous manifest of type #{media_type[0, 100].inspect}")
+      end
+      new(Descriptor.new(media_type, digest, bytes.size.to_i64), bytes, content)
+    rescue ex : JSON::ParseException
+      raise UnsupportedArtifactError.new("Malformed manifest: #{ex.message}", cause: ex)
     end
   end
 end

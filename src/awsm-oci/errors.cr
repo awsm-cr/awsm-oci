@@ -1,181 +1,107 @@
 module Awsm::Oci
-  # Base exception class for all `Awsm::Oci` errors.
-  #
-  # ```
-  # begin
-  #   client.pull("ghcr.io/awsm-cr/missing:latest")
-  # rescue ex : Awsm::Oci::Error
-  #   STDERR.puts "OCI error: #{ex.message}"
-  # end
-  # ```
-  class Error < Exception
+  # Base class of every error raised by `Awsm::Oci`.
+  class Error < Awsm::Error::Base
   end
 
-  # Raised when an OCI image reference string cannot be parsed or fails
-  # OCI Distribution Spec grammar validation.
-  #
-  # ```
-  # begin
-  #   Awsm::Oci::Reference.parse("INVALID::REF")
-  # rescue ex : Awsm::Oci::InvalidReferenceError
-  #   puts ex.message
-  # end
-  # ```
+  # Raised when an image reference does not follow the OCI grammar.
   class InvalidReferenceError < Error
   end
 
-  # Raised when registry authentication fails (e.g., invalid credentials,
-  # missing token in challenge response, or HTTP 401/403 after retry).
-  #
-  # ```
-  # begin
-  #   client.pull("ghcr.io/private/repo:v1")
-  # rescue ex : Awsm::Oci::AuthenticationError
-  #   puts "Auth failed: #{ex.message}"
-  # end
-  # ```
+  # Raised when a digest is malformed or uses an unsupported algorithm.
+  # Only `sha256` and `sha512` are accepted, because content addressed by
+  # anything else could not be verified.
+  class InvalidDigestError < Error
+  end
+
+  # Raised when content does not hash to, or have the size of, the descriptor
+  # or pinned reference it was requested by.
+  class DigestMismatchError < Error
+    # What the reference or descriptor promised.
+    getter expected : String
+
+    # What was received.
+    getter actual : String
+
+    def initialize(@expected : String, @actual : String)
+      super("Content mismatch: expected #{@expected}, got #{@actual}")
+    end
+  end
+
+  # Raised when the registry's reply is larger than `Limits` allows.
+  class LimitExceededError < Error
+  end
+
+  # Raised when a request could not be completed: connection failures,
+  # timeouts, malformed HTTP.
+  class TransportError < Error
+  end
+
+  # Raised when a registry replies with something the distribution
+  # specification forbids, or that would be unsafe to act on (such as a
+  # redirect from HTTPS to plain HTTP).
+  class ProtocolError < Error
+  end
+
+  # Raised when the registry refuses the configured credentials (or their
+  # absence), or its authentication challenge cannot be answered.
   class AuthenticationError < Error
   end
 
-  # Raised when a requested repository, manifest, tag, or blob is not found
-  # on the registry (HTTP 404).
-  #
-  # ```
-  # begin
-  #   client.fetch_manifest("localhost:5000/ns/missing:v1")
-  # rescue ex : Awsm::Oci::NotFoundError
-  #   puts "Not found: #{ex.message}"
-  # end
-  # ```
-  class NotFoundError < Error
+  # Raised when credentials cannot be loaded, for instance because the Docker
+  # configuration delegates them to an external credential helper.
+  class CredentialsError < Error
   end
 
-  # Raised when a downloaded blob's computed SHA-256 digest does not match
-  # the expected digest declared in the manifest descriptor.
-  #
-  # ```
-  # begin
-  #   client.pull("localhost:5000/ns/tampered:v1")
-  # rescue ex : Awsm::Oci::DigestMismatchError
-  #   puts "Expected #{ex.expected}, got #{ex.actual}"
-  # end
-  # ```
-  class DigestMismatchError < Error
-    # The digest expected by the manifest descriptor or caller.
-    getter expected : String
-
-    # The actual digest computed over the received bytes.
-    getter actual : String
-
-    # Creates a new `DigestMismatchError` recording the *expected* and *actual* digests.
-    #
-    # ```
-    # ex = Awsm::Oci::DigestMismatchError.new("sha256:aaa...", "sha256:bbb...")
-    # ex.expected # => "sha256:aaa..."
-    # ```
-    def initialize(@expected : String, @actual : String, message : String? = nil)
-      super(message || "Digest mismatch: expected #{@expected}, got #{@actual}")
-    end
+  # Raised when an artifact is not a WebAssembly artifact this client
+  # understands.
+  class UnsupportedArtifactError < Error
   end
 
-  # Represents a single structured error item returned by an OCI registry in an
-  # error response envelope (`{"errors": [{"code": ..., "message": ...}]}`).
-  #
-  # ```
-  # entry = Awsm::Oci::RegistryErrorEntry.from_json(%({"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}))
-  # entry.code # => "MANIFEST_UNKNOWN"
-  # ```
+  # One entry of the error envelope defined by the distribution specification.
   struct RegistryErrorEntry
     include JSON::Serializable
 
-    # OCI error code string (e.g. `"MANIFEST_UNKNOWN"`, `"BLOB_UNKNOWN"`).
+    # Error code, such as `MANIFEST_UNKNOWN`.
     getter code : String
 
-    # Human-readable error message from the registry.
+    # Human-readable message.
     getter message : String?
 
-    # Optional structured detail payload from the registry.
-    getter detail : JSON::Any?
-
-    # Creates a new `RegistryErrorEntry`.
-    #
-    # ```
-    # entry = Awsm::Oci::RegistryErrorEntry.new(code: "NAME_UNKNOWN", message: "repository not found")
-    # ```
-    def initialize(@code : String, @message : String? = nil, @detail : JSON::Any? = nil)
+    def initialize(@code : String, @message : String? = nil)
     end
   end
 
-  # :nodoc:
-  private struct RegistryErrorEnvelope
-    include JSON::Serializable
-
-    getter errors : Array(RegistryErrorEntry)?
-  end
-
-  # Raised when an OCI registry returns an unexpected HTTP error response.
-  #
-  # ```
-  # begin
-  #   client.push("localhost:5000/ns/app:v1", bytes)
-  # rescue ex : Awsm::Oci::RegistryError
-  #   puts "HTTP #{ex.status_code}: #{ex.message}"
-  # end
-  # ```
+  # Raised when the registry answers with an unexpected HTTP status.
   class RegistryError < Error
-    # HTTP status code returned by the registry.
+    # HTTP status code.
     getter status_code : Int32
 
-    # Raw response body returned by the registry, if any.
-    getter response_body : String?
-
-    # Parsed OCI structured error entries, if the response was valid OCI error JSON.
+    # Structured errors, empty if the body was not an OCI error envelope.
     getter errors : Array(RegistryErrorEntry)
 
-    # Creates a new `RegistryError` from the HTTP *status_code* and optional *response_body*.
-    #
-    # ```
-    # ex = Awsm::Oci::RegistryError.new(500, "internal server error")
-    # ex.status_code # => 500
-    # ```
-    def initialize(@status_code : Int32, @response_body : String? = nil, message : String? = nil)
-      @errors = RegistryError.parse_errors(@response_body)
-      msg = message || RegistryError.format_message(@status_code, @errors, @response_body)
-      super(msg)
+    def initialize(@status_code : Int32, body : String = "")
+      @errors = RegistryError.parse(body)
+      detail = @errors.map { |entry| "#{entry.code}: #{entry.message}" }.join("; ").presence || body
+      # The text is attacker-controlled and tends to be printed to terminals.
+      detail = detail.scrub.gsub(/[[:cntrl:]]+/, " ").strip
+      detail = "#{detail[0, 500]}..." if detail.size > 500
+      super(detail.empty? ? "Registry returned HTTP #{@status_code}" : "Registry returned HTTP #{@status_code}: #{detail}")
     end
 
     # :nodoc:
-    protected def self.parse_errors(body : String?) : Array(RegistryErrorEntry)
-      return [] of RegistryErrorEntry unless body && !body.empty?
-      envelope = RegistryErrorEnvelope.from_json(body)
-      envelope.errors || [] of RegistryErrorEntry
+    def self.parse(body : String) : Array(RegistryErrorEntry)
+      Envelope.from_json(body).errors
     rescue JSON::ParseException
       [] of RegistryErrorEntry
     end
 
-    # :nodoc:
-    protected def self.format_message(status_code : Int32, errors : Array(RegistryErrorEntry), body : String?) : String
-      if !errors.empty?
-        summary = errors.map { |e| e.message ? "#{e.code}: #{e.message}" : e.code }.join("; ")
-        "Registry returned HTTP #{status_code} (#{summary})"
-      elsif body && !body.empty?
-        "Registry returned HTTP #{status_code}: #{body.strip}"
-      else
-        "Registry returned HTTP #{status_code}"
-      end
+    private struct Envelope
+      include JSON::Serializable
+      getter errors : Array(RegistryErrorEntry)
     end
   end
 
-  # Raised when a manifest does not contain a recognizable WebAssembly module
-  # or component layer.
-  #
-  # ```
-  # begin
-  #   client.pull("ghcr.io/some/non-wasm-image:latest")
-  # rescue ex : Awsm::Oci::UnsupportedMediaTypeError
-  #   puts ex.message
-  # end
-  # ```
-  class UnsupportedMediaTypeError < Error
+  # Raised when a repository, manifest or blob does not exist (HTTP 404).
+  class NotFoundError < RegistryError
   end
 end

@@ -1,235 +1,126 @@
 module Awsm::Oci
-  # Parsed representation of an OCI image reference.
-  #
-  # Supports full registry-qualified references, custom ports, tags, content
-  # digests, implicit `:latest` tags, and optional Docker Hub normalization.
+  # A validated image reference: `registry[:port]/repository[:tag][@digest]`.
   #
   # ```
   # ref = Awsm::Oci::Reference.parse("ghcr.io/awsm-cr/hello:v1.0.0")
   # ref.registry   # => "ghcr.io"
   # ref.repository # => "awsm-cr/hello"
   # ref.tag        # => "v1.0.0"
-  # ref.digest     # => nil
-  # ref.reference  # => "v1.0.0"
   # ```
   struct Reference
-    # Default registry hostname used when an image reference omits one.
-    DEFAULT_REGISTRY = "registry-1.docker.io"
+    # API host of Docker Hub, used when a reference names no registry.
+    DOCKER_HUB = "registry-1.docker.io"
 
-    # Default tag applied when neither a tag nor a digest is specified.
+    # Tag used when a reference has neither tag nor digest.
     DEFAULT_TAG = "latest"
 
-    # :nodoc:
-    private REGISTRY_REGEX = /\A[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[0-9]{1,5})?\z/
+    # Longest accepted `registry/repository`, matching other clients.
+    MAX_NAME_SIZE = 255
 
-    # :nodoc:
-    private REPO_REGEX = /\A[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*\z/
+    private DOCKER_HUB_ALIASES = {"docker.io", "index.docker.io", DOCKER_HUB}
 
-    # :nodoc:
-    private TAG_REGEX = /\A[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}\z/
+    private REGISTRY   = /\A(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:.]+\])(?::([0-9]{1,5}))?\z/
+    private REPOSITORY = /\A[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:\.|_|__|-+)[a-z0-9]+)*)*\z/
+    private TAG        = /\A[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}\z/
 
-    # :nodoc:
-    private DIGEST_REGEX = /\A([a-z0-9]+(?:[+._-][a-z0-9]+)*):([a-fA-F0-9]{32,})\z/
-
-    # Registry host (and optional `:port`), e.g. `"ghcr.io"` or `"localhost:5000"`.
+    # Registry host with optional port, lowercase.
     getter registry : String
 
-    # Repository path on the registry, e.g. `"awsm-cr/hello"` or `"library/alpine"`.
+    # Repository path, such as `awsm-cr/hello`.
     getter repository : String
 
-    # Optional image tag, e.g. `"v1.0.0"` or `"latest"`.
-    # `nil` when the reference was specified strictly by digest.
+    # Tag, `nil` if the reference has only a digest.
     getter tag : String?
 
-    # Optional content digest, e.g. `"sha256:e3b0c442..."`.
-    getter digest : String?
+    # Digest the reference is pinned to, if any.
+    getter digest : ContentDigest?
 
-    # Creates a new validated `Reference` from its individual components.
-    #
-    # Raises `InvalidReferenceError` if any component fails OCI syntax rules.
-    #
-    # ```
-    # ref = Awsm::Oci::Reference.new("ghcr.io", "awsm-cr/hello", tag: "v1.0.0")
-    # ref.to_s # => "ghcr.io/awsm-cr/hello:v1.0.0"
-    # ```
-    def initialize(
-      @registry : String,
-      @repository : String,
-      @tag : String? = nil,
-      @digest : String? = nil,
-    )
+    # Builds a reference from its parts. Docker Hub aliases are normalized to
+    # `DOCKER_HUB`, and `latest` is used if both *tag* and *digest* are `nil`.
+    # Raises `InvalidReferenceError` if a part is malformed.
+    def initialize(registry : String, @repository : String, @tag : String? = nil, @digest : ContentDigest? = nil)
+      @registry = Reference.normalize_registry(registry)
       @tag = DEFAULT_TAG if @tag.nil? && @digest.nil?
-      validate!
+
+      if @registry.bytesize + 1 + @repository.bytesize > MAX_NAME_SIZE
+        raise InvalidReferenceError.new("Repository name is longer than #{MAX_NAME_SIZE} bytes")
+      end
+      unless @repository.matches?(REPOSITORY)
+        raise InvalidReferenceError.new("Invalid repository name #{@repository.inspect}")
+      end
+      if (tag = @tag) && !Reference.valid_tag?(tag)
+        raise InvalidReferenceError.new("Invalid tag #{tag[0, 160].inspect}")
+      end
     end
 
-    # Parses an OCI image reference string into a `Reference`.
+    # Parses a reference. As in Docker, a first path segment that contains
+    # neither `.` nor `:` and is not `localhost` belongs to the repository on
+    # Docker Hub, and single-segment Docker Hub names live under `library/`.
     #
-    # When *raw* omits a registry hostname, *default_registry* is used
-    # (defaults to `DEFAULT_REGISTRY`, `"registry-1.docker.io"`).
-    #
-    # When *normalize_docker_hub* is `true` (the default), `"docker.io"` and
-    # `"index.docker.io"` are normalized to `"registry-1.docker.io"`, and
-    # single-segment Docker Hub repositories (e.g. `"hello"`) are normalized
-    # to `"library/hello"`.
-    #
-    # Raises `InvalidReferenceError` on malformed inputs.
-    #
-    # ```
-    # ref = Awsm::Oci::Reference.parse("localhost:5000/my/app")
-    # ref.registry   # => "localhost:5000"
-    # ref.repository # => "my/app"
-    # ref.tag        # => "latest"
-    #
-    # hub = Awsm::Oci::Reference.parse("alpine:3.20")
-    # hub.registry   # => "registry-1.docker.io"
-    # hub.repository # => "library/alpine"
-    # ```
-    def self.parse(
-      raw : String,
-      default_registry : String = DEFAULT_REGISTRY,
-      normalize_docker_hub : Bool = true,
-    ) : Reference
-      if raw.empty? || raw.includes?(" ") || raw.includes?("\t") || raw.includes?("\n") || raw.includes?("\r")
-        raise InvalidReferenceError.new("Invalid OCI reference #{raw.inspect}: must be non-empty without whitespace")
+    # Raises `InvalidReferenceError` or `InvalidDigestError`.
+    def self.parse(raw : String) : Reference
+      if raw.bytesize > 2 * MAX_NAME_SIZE || !raw.valid_encoding?
+        raise InvalidReferenceError.new("Image reference is too long or not valid UTF-8")
       end
 
-      if raw.includes?("://")
-        raise InvalidReferenceError.new("Invalid OCI reference #{raw.inspect}: must not include a URL scheme")
+      name, at, digest = raw.partition('@')
+      last_segment = (name.rindex('/') || -1) + 1
+      tag = nil
+      if colon = name.index(':', last_segment)
+        tag = name[(colon + 1)..]
+        name = name[0...colon]
       end
 
-      rest = raw
-      digest : String? = nil
-      tag : String? = nil
-
-      # Split off @digest if present
-      if at_idx = rest.index('@')
-        digest = rest[(at_idx + 1)..]
-        rest = rest[0...at_idx]
-        if digest.empty?
-          raise InvalidReferenceError.new("Invalid OCI reference #{raw.inspect}: empty digest")
-        end
-      end
-
-      # Split off :tag if present (only after the last '/' so registry ports are preserved)
-      last_slash = rest.rindex('/')
-      colon_search_start = last_slash ? last_slash + 1 : 0
-      if colon_idx = rest.index(':', colon_search_start)
-        tag = rest[(colon_idx + 1)..]
-        rest = rest[0...colon_idx]
-        if tag.empty?
-          raise InvalidReferenceError.new("Invalid OCI reference #{raw.inspect}: empty tag")
-        end
-      end
-
-      if rest.empty?
-        raise InvalidReferenceError.new("Invalid OCI reference #{raw.inspect}: missing repository name")
-      end
-
-      registry, repository = split_registry_and_repository(rest, default_registry, normalize_docker_hub)
-
-      if repository.empty?
-        raise InvalidReferenceError.new("Invalid OCI reference #{raw.inspect}: missing repository name")
-      end
-
-      new(registry, repository, tag: tag, digest: digest)
+      registry, repository = split_name(name)
+      new(registry, repository, tag, at.empty? ? nil : ContentDigest.parse(digest))
     end
 
-    # Returns the manifest reference identifier to use in OCI API paths:
-    # the `digest` if present, otherwise the `tag` (or `"latest"`).
-    #
-    # ```
-    # Awsm::Oci::Reference.parse("ghcr.io/awsm-cr/hello:v1").reference # => "v1"
-    # ```
-    def reference : String
-      @digest || @tag || DEFAULT_TAG
+    # Returns the same repository addressed by *digest*.
+    def with_digest(digest : ContentDigest) : Reference
+      Reference.new(registry, repository, tag, digest)
     end
 
-    # Formats the reference back into canonical OCI string form.
-    #
-    # ```
-    # Awsm::Oci::Reference.parse("ghcr.io/awsm-cr/hello:v1.0.0").to_s
-    # # => "ghcr.io/awsm-cr/hello:v1.0.0"
-    # ```
+    # The identifier used in manifest requests: the digest if pinned,
+    # otherwise the tag.
+    def identifier : String
+      digest.try(&.to_s) || tag || DEFAULT_TAG
+    end
+
     def to_s(io : IO) : Nil
-      io << @registry << '/' << @repository
-      if t = @tag
-        io << ':' << t
-      end
-      if d = @digest
-        io << '@' << d
-      end
+      io << registry << '/' << repository
+      tag.try { |value| io << ':' << value }
+      digest.try { |value| io << '@' << value }
     end
 
-    private def self.split_registry_and_repository(
-      name : String,
-      default_registry : String,
-      normalize_docker_hub : Bool,
-    ) : {String, String}
-      if slash_idx = name.index('/')
-        first = name[0...slash_idx]
-        remainder = name[(slash_idx + 1)..]
-        if looks_like_registry?(first)
-          registry = first
-          repository = remainder
-        else
-          registry = default_registry
-          repository = name
-        end
+    # Whether *tag* is a well-formed tag.
+    def self.valid_tag?(tag : String) : Bool
+      tag.ascii_only? && tag.matches?(TAG)
+    end
+
+    # :nodoc:
+    #
+    # Validates a registry host and brings it into canonical form.
+    def self.normalize_registry(registry : String) : String
+      host = registry.downcase
+      match = REGISTRY.match(host) if host.bytesize <= MAX_NAME_SIZE && host.ascii_only?
+      raise InvalidReferenceError.new("Invalid registry #{registry[0, 160].inspect}") unless match
+      if port = match[1]?
+        raise InvalidReferenceError.new("Invalid registry port in #{registry.inspect}") unless 1 <= port.to_i <= 65535
+      end
+      DOCKER_HUB_ALIASES.includes?(host) ? DOCKER_HUB : host
+    end
+
+    private def self.split_name(name : String) : {String, String}
+      first, slash, rest = name.partition('/')
+      if !slash.empty? && (first.compare("localhost", case_insensitive: true) == 0 || first.includes?('.') || first.includes?(':'))
+        registry, repository = first, rest
       else
-        registry = default_registry
-        repository = name
+        registry, repository = DOCKER_HUB, name
       end
-
-      if normalize_docker_hub
-        if registry == "docker.io" || registry == "index.docker.io"
-          registry = DEFAULT_REGISTRY
-        end
-        if registry == DEFAULT_REGISTRY && !repository.includes?('/')
-          repository = "library/#{repository}"
-        end
+      if DOCKER_HUB_ALIASES.includes?(registry.downcase) && !repository.includes?('/') && !repository.empty?
+        repository = "library/#{repository}"
       end
-
       {registry, repository}
-    end
-
-    private def self.looks_like_registry?(segment : String) : Bool
-      segment == "localhost" || segment.includes?('.') || segment.includes?(':')
-    end
-
-    private def validate! : Nil
-      unless @registry.matches?(REGISTRY_REGEX)
-        raise InvalidReferenceError.new("Invalid registry host: #{@registry.inspect}")
-      end
-
-      if colon_idx = @registry.rindex(':')
-        port_str = @registry[(colon_idx + 1)..]
-        port = port_str.to_i?
-        if port.nil? || port <= 0 || port > 65535
-          raise InvalidReferenceError.new("Invalid registry port in #{@registry.inspect}")
-        end
-      end
-
-      unless @repository.matches?(REPO_REGEX)
-        raise InvalidReferenceError.new("Invalid OCI repository name: #{@repository.inspect}")
-      end
-
-      if t = @tag
-        unless t.matches?(TAG_REGEX)
-          raise InvalidReferenceError.new("Invalid OCI tag: #{t.inspect}")
-        end
-      end
-
-      if d = @digest
-        match = d.match(DIGEST_REGEX)
-        unless match
-          raise InvalidReferenceError.new("Invalid OCI digest: #{d.inspect}")
-        end
-        algo = match[1]
-        hex = match[2]
-        if algo == "sha256" && hex.size != 64
-          raise InvalidReferenceError.new("Invalid sha256 digest length in #{d.inspect}: expected 64 hex characters")
-        end
-      end
     end
   end
 end

@@ -11,24 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-
-      - name: Run tests
-        run: crystal spec
-
   format:
-    name: Format Check
+    name: Format check
     runs-on: ubuntu-latest
 
     steps:
@@ -43,8 +27,8 @@ jobs:
       - name: Check formatting
         run: crystal tool format --check
 
-  multi-threading:
-    name: Multi-threading Test
+  test:
+    name: Specs
     runs-on: ubuntu-latest
 
     steps:
@@ -56,5 +40,58 @@ jobs:
         with:
           crystal: latest
 
-      - name: Run tests with multi-threading
+      - name: Install dependencies
+        run: shards install
+
+      - name: Run specs
+        run: crystal spec
+
+      - name: Run specs with multi-threading
         run: crystal spec -Dmt
+
+  registry:
+    name: Real registries
+    runs-on: ubuntu-latest
+    services:
+      distribution2:
+        image: registry:2
+        ports: ["5000:5000"]
+      distribution3:
+        image: registry:3
+        ports: ["5001:5000"]
+      zot:
+        image: ghcr.io/project-zot/zot-linux-amd64:v2.1.24
+        ports: ["5002:5000"]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+
+      - name: Install dependencies
+        run: shards install
+
+      - name: Build
+        run: crystal build integration/registry_spec.cr -o registry_spec
+
+      - name: distribution 2 (no referrers API)
+        run: REGISTRY=localhost:5000 ./registry_spec
+
+      - name: distribution 3 (no referrers API)
+        run: REGISTRY=localhost:5001 ./registry_spec
+
+      - name: zot (referrers API)
+        run: REGISTRY=localhost:5002 ./registry_spec
+
+      - name: distribution 2 with a login
+        run: |
+          mkdir auth
+          docker run --rm --entrypoint htpasswd httpd:2 -Bbn user secret > auth/htpasswd
+          docker run -d -p 5003:5000 -v "$PWD/auth:/auth" -e REGISTRY_AUTH=htpasswd \
+            -e REGISTRY_AUTH_HTPASSWD_REALM=test -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2
+          curl --retry 20 --retry-delay 1 --retry-all-errors -sS -o /dev/null http://localhost:5003/v2/
+          REGISTRY=localhost:5003 REGISTRY_USER=user REGISTRY_PASSWORD=secret ./registry_spec

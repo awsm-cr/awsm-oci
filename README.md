@@ -5,30 +5,11 @@
 
 [![CI](https://github.com/awsm-cr/awsm-oci/actions/workflows/ci.yml/badge.svg)](https://github.com/awsm-cr/awsm-oci/actions/workflows/ci.yml)
 
-Zero-dependency pure-Crystal **OCI Distribution Spec v1.1** registry client for pulling and pushing WebAssembly modules and components (`ghcr.io`, Docker Hub, Quay, Harbor, Zot, and private registries).
+Pushes and pulls WebAssembly modules and components to and from OCI registries (GitHub, Docker Hub, Quay, Harbor, Zot, `distribution`, ...).
 
-## Features
-
-- **Zero External Dependencies**: Built exclusively on the Crystal standard library (`http/client`, `json`, `digest/sha256`, `uri`, `base64`, `sync`).
-- **OCI Image Reference Parser (`Awsm::Oci::Reference`)**:
-  - Parses registry, repository, tag, and digest references (e.g. `ghcr.io/awsm-cr/hello:v1.0.0`, `localhost:5000/my/app:latest`, `registry.example.com:8443/ns/pkg@sha256:...`).
-  - Automatic `:latest` default tag and optional Docker Hub (`registry-1.docker.io` / `library/<name>`) normalization.
-  - Strict OCI grammar validation with typed `InvalidReferenceError`.
-- **Standard Wasm OCI Media Types & Manifest Models**:
-  - CNCF WebAssembly OCI media types (`application/vnd.wasm.config.v1+json`, `application/vnd.wasm.config.v0+json`, `application/vnd.wasm.content.layer.v1+wasm`, `application/vnd.wasm.component.v1+wasm`, `application/vnd.oci.image.manifest.v1+json`, `application/vnd.oci.empty.v1+json`).
-  - JSON-serializable `Descriptor`, `Manifest`, `WasmConfig`, and `WasmComponentMetadata`.
-- **Automatic Registry Authentication**:
-  - RFC 6750 / Docker Registry Token Auth `WWW-Authenticate: Bearer` challenge parser.
-  - Transparent `401 Unauthorized` challenge-response token exchange with optional `BasicAuth` credentials.
-  - Thread-safe token caching per `(registry, scope)` backed by `Sync::RWLock` (multi-threading `-Dmt` safe).
-- **Cryptographic Integrity & Full Registry Operations**:
-  - `pull` fetches the manifest, locates the Wasm component or module layer, downloads the blob (following cross-host redirects safely), and verifies its SHA-256 digest (raising `DigestMismatchError` on tampering).
-  - `push` uploads the Wasm config and layer blobs (skipping existing blobs via `HEAD`, supporting both single-request `?digest=` and two-step `Location` uploads) and publishes the OCI image manifest.
-  - `head_manifest`, `fetch_manifest`, `fetch_blob`, `blob_exists?`, `list_tags`, and `ping`.
+Artifacts use the [CNCF Wasm OCI artifact layout](https://tag-runtime.cncf.io/wgs/wasm/deliverables/wasm-oci-artifact/): one `application/wasm` layer and an `application/vnd.wasm.config.v0+json` config. They are interchangeable with those of `wkg`. The protocol is the [OCI distribution specification 1.1](https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md), except that deleting content, mounting blobs across repositories and resuming interrupted transfers are not implemented.
 
 ## Installation
-
-Add `awsm-oci` to your `shard.yml`:
 
 ```yaml
 dependencies:
@@ -36,60 +17,57 @@ dependencies:
     github: awsm-cr/awsm-oci
 ```
 
-Run `shards install`.
-
 ## Usage
-
-### Pulling a WebAssembly Module or Component
 
 ```crystal
 require "awsm-oci"
 
 client = Awsm::Oci::Client.new
+
 result = client.pull("ghcr.io/awsm-cr/hello:v1.0.0")
-
-puts "Digest:     #{result.digest}"
-puts "Media Type: #{result.media_type}"
-puts "Component?: #{result.component?}"
-puts "Size:       #{result.bytes.size} bytes"
+result.bytes      # the binary
+result.component? # component or core module
+result.reference  # pinned to the digest: ghcr.io/awsm-cr/hello:v1.0.0@sha256:...
 ```
-
-### Pushing a WebAssembly Component with Authentication
 
 ```crystal
-require "awsm-oci"
+credentials = Awsm::Oci::StaticCredentials.new({
+  "ghcr.io" => Awsm::Oci::BasicCredential.new(ENV["OCI_USER"], ENV["OCI_TOKEN"]),
+})
+client = Awsm::Oci::Client.new(credentials: credentials)
 
-auth = Awsm::Oci::BasicAuth.new(ENV["OCI_USER"], ENV["OCI_TOKEN"])
-client = Awsm::Oci::Client.new(auth: auth)
-
-wasm_bytes = File.read("hello.wasm").to_slice
-result = client.push(
-  "ghcr.io/awsm-cr/hello:v1.0.0",
-  wasm_bytes,
-  component: true,
-  annotations: {"org.opencontainers.image.source" => "https://github.com/awsm-cr/hello"}
-)
-
-puts "Pushed manifest: #{result.digest}"
+client.push("ghcr.io/awsm-cr/hello:v1.0.0", File.read("hello.wasm").to_slice,
+  annotations: {"org.opencontainers.image.source" => "https://github.com/awsm-cr/hello"})
 ```
 
-### Connecting to a Local Plain-HTTP Registry
+`Awsm::Oci::DockerConfig.load` reads what `docker login` stored instead. Credential helpers are not run; if one holds the secret, `CredentialsError` is raised.
+
+Registries are contacted over TLS unless listed:
 
 ```crystal
-require "awsm-oci"
-
-client = Awsm::Oci::Client.new(plain_http: true)
-tags = client.list_tags("localhost:5000/my/app")
-puts "Available tags: #{tags.join(", ")}"
+client = Awsm::Oci::Client.new(plain_http: ["localhost:5000"])
+client.tags("localhost:5000/my/app")
 ```
 
-## Development & Testing
+Signatures, SBOMs and other artifacts referring to a manifest are pushed with `subject:` and listed with `Client#referrers`, which also works on registries without the referrers API. Multi-platform indexes resolve to their `wasip2` entry, then `wasip1`, unless `systems:` says otherwise.
+
+## Security
+
+The registry is not trusted:
+
+- Manifests pinned by digest, index entries and blobs are verified against their SHA-256 or SHA-512 digest and size. Other algorithms are rejected.
+- Credentials belong to one registry. They are sent only to its scheme, host and port, and to the token server it names itself. Redirects, upload locations and pagination links elsewhere never receive them.
+- HTTPS is never abandoned for plain HTTP.
+- Sizes, page and redirect counts, idle time and total time are bounded, see `Limits` and `Timeouts`.
+
+A tag can still move, and whoever controls the registry decides what it points to. Pin digests to rule that out.
+
+## Development
 
 ```bash
 crystal spec
 crystal spec -Dmt
-crystal tool format --check
-crystal docs
+REGISTRY=localhost:5000 crystal spec integration   # needs a disposable registry
 ```
 
 ## License
