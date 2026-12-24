@@ -1,0 +1,9 @@
+name: awsm-oci
+version: 0.1.0
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+crystal: '>= 1.18.2'
+
+license: MIT
