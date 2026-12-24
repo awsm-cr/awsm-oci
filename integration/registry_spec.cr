@@ -58,7 +58,8 @@ describe "a real registry" do
   it "lists tags over several pages" do
     ref = "#{REGISTRY}/awsm/#{RUN}/tags"
     5.times { |i| client.push("#{ref}:t#{i}", WASM_MODULE) }
-    client.tags(ref, page_size: 2).should eq Array.new(5) { |i| "t#{i}" }
+    # Not every registry sorts them, although the specification asks for it.
+    client.tags(ref, page_size: 2).sort.should eq Array.new(5) { |i| "t#{i}" }
   end
 
   it "tracks referrers" do
