@@ -1,5 +1,8 @@
 # awsm-oci
 
+> [!WARNING]
+> **Experimental.** It has known **credential leak and digest verification bugs**. Do not use it with real credentials.
+
 [![CI](https://github.com/awsm-cr/awsm-oci/actions/workflows/ci.yml/badge.svg)](https://github.com/awsm-cr/awsm-oci/actions/workflows/ci.yml)
 
 Zero-dependency pure-Crystal **OCI Distribution Spec v1.1** registry client for pulling and pushing WebAssembly modules and components (`ghcr.io`, Docker Hub, Quay, Harbor, Zot, and private registries).
