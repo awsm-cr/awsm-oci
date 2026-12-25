@@ -25,6 +25,10 @@ require "./awsm-oci/blob_upload"
 require "./awsm-oci/client"
 require "./awsm-oci/referrers"
 
+# WebAssembly in pure Crystal, made of the shards at https://github.com/awsm-cr.
+module Awsm
+end
+
 # Pushes and pulls WebAssembly modules and components to and from OCI
 # registries, in the artifact layout defined by the CNCF Wasm working group.
 #
