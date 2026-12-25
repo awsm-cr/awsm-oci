@@ -1,8 +1,5 @@
 # awsm-oci
 
-> [!WARNING]
-> **Experimental.** It has known **credential leak and digest verification bugs**. Do not use it with real credentials.
-
 [![CI](https://github.com/awsm-cr/awsm-oci/actions/workflows/ci.yml/badge.svg)](https://github.com/awsm-cr/awsm-oci/actions/workflows/ci.yml)
 
 Pushes and pulls WebAssembly modules and components to and from OCI registries (GitHub, Docker Hub, Quay, Harbor, Zot, `distribution`, ...).
