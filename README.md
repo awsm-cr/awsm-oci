@@ -12,6 +12,7 @@ Artifacts use the [CNCF Wasm OCI artifact layout](https://tag-runtime.cncf.io/wg
 dependencies:
   awsm-oci:
     github: awsm-cr/awsm-oci
+    version: ~> 0.1.0
 ```
 
 ## Usage
